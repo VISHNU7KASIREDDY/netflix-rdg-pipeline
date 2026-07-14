@@ -1,0 +1,31 @@
+# =============================================================================
+# Netflix RDG Pipeline — Python Dependencies
+# =============================================================================
+# Install with: pip install -r requirements.txt
+# PyFlink dependencies are installed separately inside the Flink Docker image.
+# =============================================================================
+
+# --- FastAPI & ASGI Server ---------------------------------------------------
+fastapi==0.111.0           # High-performance async web framework
+uvicorn[standard]==0.30.1  # ASGI server with auto-reload support
+pydantic==2.7.1            # Data validation via Python type hints (v2)
+pydantic-settings==2.3.0   # Load settings from .env using Pydantic models
+
+# --- Kafka Client ------------------------------------------------------------
+confluent-kafka==2.4.0     # librdkafka-based client — same library Netflix uses
+                           # Far superior performance vs. pure-python kafka-python
+
+# --- Utilities ---------------------------------------------------------------
+python-dotenv==1.0.1       # Load .env into os.environ at startup
+faker==25.2.0              # Generate realistic fake user/movie data
+orjson==3.10.3             # Fast JSON serialization (used for Kafka payloads)
+python-json-logger==2.0.7  # Structured JSON logging for production readability
+
+# --- PyFlink (installed in Docker, listed here for reference) ----------------
+# apache-flink==1.18.1     # PyFlink — installed inside the Flink Docker image
+#                          # Not installed on host to avoid Java dependency issues
+
+# --- Development / Testing ---------------------------------------------------
+httpx==0.27.0              # Async HTTP client for integration tests
+pytest==8.2.1              # Test runner
+pytest-asyncio==0.23.7     # Async test support

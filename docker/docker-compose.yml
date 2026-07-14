@@ -1,0 +1,260 @@
+# =============================================================================
+# docker-compose.yml — Netflix RDG Pipeline Infrastructure
+# =============================================================================
+#
+# This file defines 4 services that together form the complete pipeline:
+#
+#   kafka          → Message broker (KRaft mode, no ZooKeeper)
+#   jobmanager     → Flink Job Manager (coordinates distributed execution)
+#   taskmanager    → Flink Task Manager (executes processing tasks)
+#   api            → FastAPI service (REST endpoints, Kafka producer)
+#
+# Netflix equivalent:
+#   - Kafka clusters run on AWS with hundreds of brokers
+#   - Flink runs on dedicated compute clusters with auto-scaling
+#   - APIs run on containerized microservices behind an API gateway
+#
+# For local development we collapse this into a single-node setup.
+# =============================================================================
+
+version: "3.8"
+
+services:
+
+  # ===========================================================================
+  # KAFKA — KRaft Mode (No ZooKeeper)
+  # ===========================================================================
+  # KRaft (Kafka Raft Metadata) mode, introduced in Kafka 3.3, eliminates
+  # the dependency on ZooKeeper. The broker itself manages cluster metadata
+  # using the Raft consensus algorithm — simpler and faster.
+  #
+  # Netflix moved to KRaft in production to reduce operational overhead.
+  # ===========================================================================
+  kafka:
+    image: bitnami/kafka:3.7.0
+    container_name: kafka
+    ports:
+      - "9092:9092"      # External port — used by tools on the host machine
+      - "9093:9093"      # KRaft controller port (internal metadata management)
+    environment:
+      # --- KRaft Configuration -----------------------------------------------
+      KAFKA_CFG_NODE_ID: 1
+      # Unique numeric ID for this broker node. In a multi-broker cluster
+      # each node gets a different ID.
+
+      KAFKA_CFG_PROCESS_ROLES: broker,controller
+      # This node acts as BOTH a broker (handles producers/consumers) AND
+      # a controller (manages partition leadership via Raft). In production,
+      # Netflix separates these roles across dedicated nodes for isolation.
+
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      # The list of controller nodes participating in the Raft quorum.
+      # Format: nodeId@host:controllerPort
+
+      # --- Listener Configuration --------------------------------------------
+      KAFKA_CFG_LISTENERS: PLAINTEXT://:29092,EXTERNAL://:9092,CONTROLLER://:9093
+      # Three listener types:
+      #   PLAINTEXT  → internal Docker network (used by FastAPI and Flink)
+      #   EXTERNAL   → host machine access (curl, Kafka tools)
+      #   CONTROLLER → Raft controller communication (broker-to-broker)
+
+      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,EXTERNAL://localhost:9092
+      # What address clients are told to connect to after initial bootstrap.
+      # Services inside Docker use PLAINTEXT://kafka:29092
+      # Tools on the host use EXTERNAL://localhost:9092
+
+      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CFG_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      # --- Topic Defaults ----------------------------------------------------
+      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # We create topics explicitly via script so we control partition count
+      # and replication factor. Auto-creation leads to misconfigured topics.
+
+      KAFKA_CFG_NUM_PARTITIONS: 3
+      # Default partition count for new topics. More partitions = more
+      # parallelism. Netflix uses dozens of partitions per high-volume topic.
+
+      KAFKA_CFG_DEFAULT_REPLICATION_FACTOR: 1
+      # Single replica for local dev. Production: 3+ replicas for durability.
+
+      KAFKA_CFG_LOG_RETENTION_HOURS: 24
+      # Retain messages for 24 hours. Netflix uses longer retention for
+      # replay and backfill scenarios.
+
+      KAFKA_CFG_MESSAGE_MAX_BYTES: 1048576
+      # Maximum message size: 1MB. Sufficient for event payloads.
+
+    volumes:
+      - kafka_data:/bitnami/kafka
+    networks:
+      - pipeline_network
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server localhost:29092 --list || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ===========================================================================
+  # KAFKA INIT — Topic Creation Job
+  # ===========================================================================
+  # A one-shot container that creates our three Kafka topics after the broker
+  # is healthy. Using a separate init container is a clean pattern that avoids
+  # embedding topic management logic in the broker container itself.
+  # ===========================================================================
+  kafka-init:
+    image: bitnami/kafka:3.7.0
+    container_name: kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - pipeline_network
+    command: >
+      bash -c "
+        echo '=== Creating Kafka Topics ===' &&
+        kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists
+          --topic movie-events --partitions 3 --replication-factor 1 &&
+        kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists
+          --topic search-events --partitions 3 --replication-factor 1 &&
+        kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists
+          --topic user-events --partitions 3 --replication-factor 1 &&
+        echo '=== Topics Created ===' &&
+        kafka-topics.sh --bootstrap-server kafka:29092 --list
+      "
+    restart: "no"
+
+  # ===========================================================================
+  # FLINK JOB MANAGER
+  # ===========================================================================
+  # The Job Manager is the master node of the Flink cluster. It:
+  #   - Accepts job submissions
+  #   - Schedules tasks across Task Managers
+  #   - Coordinates checkpointing for fault tolerance
+  #   - Exposes the Flink Web UI at port 8081
+  #
+  # Netflix uses Flink on YARN/Kubernetes, which provides the same
+  # Job Manager / Task Manager model but with dynamic resource allocation.
+  # ===========================================================================
+  jobmanager:
+    build:
+      context: ..
+      dockerfile: docker/flink/Dockerfile
+    container_name: flink-jobmanager
+    ports:
+      - "8081:8081"    # Flink Web UI — monitor jobs, task slots, metrics
+    command: jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        jobmanager.rpc.port: 6123
+        jobmanager.memory.process.size: 1600m
+        rest.port: 8081
+        rest.address: 0.0.0.0
+        execution.checkpointing.interval: 10000
+        state.backend: hashmap
+        # hashmap = heap memory state backend (for local dev)
+        # Netflix uses RocksDB state backend for TB-scale stateful processing
+    volumes:
+      - ../flink/jobs:/opt/flink/jobs
+      - ../flink/processors:/opt/flink/processors
+      - ../graph:/opt/flink/graph
+      - ../models:/opt/flink/models
+      - ../utils:/opt/flink/utils
+      - ../.env:/opt/flink/.env
+    networks:
+      - pipeline_network
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # ===========================================================================
+  # FLINK TASK MANAGER
+  # ===========================================================================
+  # Task Managers are the worker nodes of the Flink cluster. Each Task Manager
+  # provides a fixed number of "task slots" — isolated execution units.
+  # Each stage in the pipeline (validate, normalize, enrich, etc.) runs in
+  # one or more task slots.
+  #
+  # We run 2 Task Managers each with 2 slots = 4 total slots of parallelism.
+  # Netflix runs hundreds of task managers per job for massive throughput.
+  # ===========================================================================
+  taskmanager:
+    build:
+      context: ..
+      dockerfile: docker/flink/Dockerfile
+    container_name: flink-taskmanager
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        jobmanager.rpc.port: 6123
+        taskmanager.memory.process.size: 1728m
+        taskmanager.numberOfTaskSlots: 2
+        state.backend: hashmap
+    volumes:
+      - ../flink/jobs:/opt/flink/jobs
+      - ../flink/processors:/opt/flink/processors
+      - ../graph:/opt/flink/graph
+      - ../models:/opt/flink/models
+      - ../utils:/opt/flink/utils
+      - ../.env:/opt/flink/.env
+    networks:
+      - pipeline_network
+    depends_on:
+      - jobmanager
+
+  # ===========================================================================
+  # FASTAPI — REST Ingestion Service
+  # ===========================================================================
+  # The public-facing REST API. Every endpoint publishes an event to Kafka
+  # and returns immediately. No business logic. No database writes.
+  #
+  # This is the Netflix "edge ingestion" layer — thin, fast, stateless.
+  # Netflix's actual ingestion endpoints handle millions of requests per second.
+  # ===========================================================================
+  api:
+    build:
+      context: ..
+      dockerfile: docker/api/Dockerfile
+    container_name: netflix-rdg-api
+    ports:
+      - "8000:8000"    # FastAPI REST endpoint
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC_MOVIE_EVENTS: movie-events
+      KAFKA_TOPIC_SEARCH_EVENTS: search-events
+      KAFKA_TOPIC_USER_EVENTS: user-events
+      API_HOST: "0.0.0.0"
+      API_PORT: "8000"
+      LOG_LEVEL: INFO
+    volumes:
+      - ..:/app
+    networks:
+      - pipeline_network
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+# =============================================================================
+# NETWORKS
+# =============================================================================
+networks:
+  pipeline_network:
+    driver: bridge
+    # All services communicate over this isolated bridge network.
+    # The kafka broker is reachable at hostname "kafka" within this network.
+
+# =============================================================================
+# VOLUMES
+# =============================================================================
+volumes:
+  kafka_data:
+    driver: local
+    # Persists Kafka log segments across container restarts.
+    # Without this, all messages are lost when kafka container restarts.

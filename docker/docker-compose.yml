@@ -1,20 +1,23 @@
 # =============================================================================
-# docker-compose.yml — Netflix RDG Pipeline Infrastructure
+# docker-compose.yml — Netflix RDG Pipeline Infrastructure (Full Stack)
 # =============================================================================
 #
-# This file defines 4 services that together form the complete pipeline:
-#
+# Part 1 services (unchanged):
 #   kafka          → Message broker (KRaft mode, no ZooKeeper)
-#   jobmanager     → Flink Job Manager (coordinates distributed execution)
-#   taskmanager    → Flink Task Manager (executes processing tasks)
-#   api            → FastAPI service (REST endpoints, Kafka producer)
+#   kafka-init     → One-shot topic creation job (now creates 6 topics)
+#   jobmanager     → Flink Job Manager
+#   taskmanager    → Flink Task Manager
+#   api            → FastAPI REST ingestion service (:8000)
+#
+# Part 2 services (new — Data Mesh):
+#   neo4j          → Graph database (:7474 UI, :7687 Bolt)
+#   data-mesh      → Kafka consumer + Neo4j writer service (:8001)
 #
 # Netflix equivalent:
 #   - Kafka clusters run on AWS with hundreds of brokers
 #   - Flink runs on dedicated compute clusters with auto-scaling
-#   - APIs run on containerized microservices behind an API gateway
-#
-# For local development we collapse this into a single-node setup.
+#   - Neo4j runs in Enterprise cluster mode with read replicas
+#   - Data Mesh runs as a Kubernetes Deployment (3+ replicas)
 # =============================================================================
 
 version: "3.8"
@@ -24,68 +27,26 @@ services:
   # ===========================================================================
   # KAFKA — KRaft Mode (No ZooKeeper)
   # ===========================================================================
-  # KRaft (Kafka Raft Metadata) mode, introduced in Kafka 3.3, eliminates
-  # the dependency on ZooKeeper. The broker itself manages cluster metadata
-  # using the Raft consensus algorithm — simpler and faster.
-  #
-  # Netflix moved to KRaft in production to reduce operational overhead.
-  # ===========================================================================
   kafka:
     image: bitnami/kafka:3.7.0
     container_name: kafka
     ports:
-      - "9092:9092"      # External port — used by tools on the host machine
-      - "9093:9093"      # KRaft controller port (internal metadata management)
+      - "9092:9092"
+      - "9093:9093"
     environment:
-      # --- KRaft Configuration -----------------------------------------------
       KAFKA_CFG_NODE_ID: 1
-      # Unique numeric ID for this broker node. In a multi-broker cluster
-      # each node gets a different ID.
-
       KAFKA_CFG_PROCESS_ROLES: broker,controller
-      # This node acts as BOTH a broker (handles producers/consumers) AND
-      # a controller (manages partition leadership via Raft). In production,
-      # Netflix separates these roles across dedicated nodes for isolation.
-
       KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
-      # The list of controller nodes participating in the Raft quorum.
-      # Format: nodeId@host:controllerPort
-
-      # --- Listener Configuration --------------------------------------------
       KAFKA_CFG_LISTENERS: PLAINTEXT://:29092,EXTERNAL://:9092,CONTROLLER://:9093
-      # Three listener types:
-      #   PLAINTEXT  → internal Docker network (used by FastAPI and Flink)
-      #   EXTERNAL   → host machine access (curl, Kafka tools)
-      #   CONTROLLER → Raft controller communication (broker-to-broker)
-
       KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,EXTERNAL://localhost:9092
-      # What address clients are told to connect to after initial bootstrap.
-      # Services inside Docker use PLAINTEXT://kafka:29092
-      # Tools on the host use EXTERNAL://localhost:9092
-
       KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
       KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_CFG_INTER_BROKER_LISTENER_NAME: PLAINTEXT
-
-      # --- Topic Defaults ----------------------------------------------------
       KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "false"
-      # We create topics explicitly via script so we control partition count
-      # and replication factor. Auto-creation leads to misconfigured topics.
-
       KAFKA_CFG_NUM_PARTITIONS: 3
-      # Default partition count for new topics. More partitions = more
-      # parallelism. Netflix uses dozens of partitions per high-volume topic.
-
       KAFKA_CFG_DEFAULT_REPLICATION_FACTOR: 1
-      # Single replica for local dev. Production: 3+ replicas for durability.
-
       KAFKA_CFG_LOG_RETENTION_HOURS: 24
-      # Retain messages for 24 hours. Netflix uses longer retention for
-      # replay and backfill scenarios.
-
       KAFKA_CFG_MESSAGE_MAX_BYTES: 1048576
-      # Maximum message size: 1MB. Sufficient for event payloads.
-
     volumes:
       - kafka_data:/bitnami/kafka
     networks:
@@ -98,11 +59,11 @@ services:
       start_period: 30s
 
   # ===========================================================================
-  # KAFKA INIT — Topic Creation Job
+  # KAFKA INIT — Topic Creation Job (Part 1 + Part 2 topics)
   # ===========================================================================
-  # A one-shot container that creates our three Kafka topics after the broker
-  # is healthy. Using a separate init container is a clean pattern that avoids
-  # embedding topic management logic in the broker container itself.
+  # Creates ALL 6 topics in one shot:
+  #   Part 1:  movie-events, search-events, user-events
+  #   Part 2:  graph-records, graph-records-invalid, graph-records-dlq
   # ===========================================================================
   kafka-init:
     image: bitnami/kafka:3.7.0
@@ -114,29 +75,35 @@ services:
       - pipeline_network
     command: >
       bash -c "
-        echo '=== Creating Kafka Topics ===' &&
+        echo '=== Creating Kafka Topics (Part 1 + Part 2) ===' &&
+
         kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists
           --topic movie-events --partitions 3 --replication-factor 1 &&
+
         kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists
           --topic search-events --partitions 3 --replication-factor 1 &&
+
         kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists
           --topic user-events --partitions 3 --replication-factor 1 &&
-        echo '=== Topics Created ===' &&
+
+        kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists
+          --topic graph-records --partitions 3 --replication-factor 1 &&
+
+        kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists
+          --topic graph-records-invalid --partitions 1 --replication-factor 1 &&
+
+        kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists
+          --topic graph-records-dlq --partitions 1 --replication-factor 1
+          --config retention.ms=2592000000 &&
+
+        echo '=== All Topics Created ===' &&
         kafka-topics.sh --bootstrap-server kafka:29092 --list
       "
+    # graph-records-dlq has 30-day retention (2592000000ms) for replay scenarios.
     restart: "no"
 
   # ===========================================================================
   # FLINK JOB MANAGER
-  # ===========================================================================
-  # The Job Manager is the master node of the Flink cluster. It:
-  #   - Accepts job submissions
-  #   - Schedules tasks across Task Managers
-  #   - Coordinates checkpointing for fault tolerance
-  #   - Exposes the Flink Web UI at port 8081
-  #
-  # Netflix uses Flink on YARN/Kubernetes, which provides the same
-  # Job Manager / Task Manager model but with dynamic resource allocation.
   # ===========================================================================
   jobmanager:
     build:
@@ -144,7 +111,7 @@ services:
       dockerfile: docker/flink/Dockerfile
     container_name: flink-jobmanager
     ports:
-      - "8081:8081"    # Flink Web UI — monitor jobs, task slots, metrics
+      - "8081:8081"
     command: jobmanager
     environment:
       FLINK_PROPERTIES: |
@@ -155,8 +122,6 @@ services:
         rest.address: 0.0.0.0
         execution.checkpointing.interval: 10000
         state.backend: hashmap
-        # hashmap = heap memory state backend (for local dev)
-        # Netflix uses RocksDB state backend for TB-scale stateful processing
     volumes:
       - ../flink/jobs:/opt/flink/jobs
       - ../flink/processors:/opt/flink/processors
@@ -172,14 +137,6 @@ services:
 
   # ===========================================================================
   # FLINK TASK MANAGER
-  # ===========================================================================
-  # Task Managers are the worker nodes of the Flink cluster. Each Task Manager
-  # provides a fixed number of "task slots" — isolated execution units.
-  # Each stage in the pipeline (validate, normalize, enrich, etc.) runs in
-  # one or more task slots.
-  #
-  # We run 2 Task Managers each with 2 slots = 4 total slots of parallelism.
-  # Netflix runs hundreds of task managers per job for massive throughput.
   # ===========================================================================
   taskmanager:
     build:
@@ -207,13 +164,7 @@ services:
       - jobmanager
 
   # ===========================================================================
-  # FASTAPI — REST Ingestion Service
-  # ===========================================================================
-  # The public-facing REST API. Every endpoint publishes an event to Kafka
-  # and returns immediately. No business logic. No database writes.
-  #
-  # This is the Netflix "edge ingestion" layer — thin, fast, stateless.
-  # Netflix's actual ingestion endpoints handle millions of requests per second.
+  # FASTAPI — REST Ingestion Service (Part 1)
   # ===========================================================================
   api:
     build:
@@ -221,7 +172,7 @@ services:
       dockerfile: docker/api/Dockerfile
     container_name: netflix-rdg-api
     ports:
-      - "8000:8000"    # FastAPI REST endpoint
+      - "8000:8000"
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       KAFKA_TOPIC_MOVIE_EVENTS: movie-events
@@ -241,14 +192,111 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
+  # ===========================================================================
+  # NEO4J — Graph Database (Part 2)
+  # ===========================================================================
+  # Neo4j 5.x Community Edition.
+  # The Data Mesh writes nodes and edges here using MERGE (idempotent).
+  #
+  # Neo4j Browser UI:    http://localhost:7474
+  # Default login:       neo4j / neo4jpassword
+  # Bolt (driver) URI:   bolt://localhost:7687
+  #
+  # Netflix equivalent:
+  #   Neo4j Enterprise cluster with 3+ core servers and N read replicas,
+  #   deployed on dedicated EC2 instances with io2 EBS volumes.
+  # ===========================================================================
+  neo4j:
+    image: neo4j:5.26.0-community
+    container_name: neo4j
+    ports:
+      - "7474:7474"    # HTTP browser UI
+      - "7687:7687"    # Bolt protocol (used by the Python driver)
+    environment:
+      NEO4J_AUTH: neo4j/neo4jpassword
+      # Initial admin credentials. Change after first login in production.
+
+      NEO4J_PLUGINS: '["apoc"]'
+      # APOC (Awesome Procedures on Cypher) — utility library used for
+      # advanced graph operations. Optional but useful for future queries.
+
+      NEO4J_dbms_memory_pagecache_size: 512m
+      NEO4J_dbms_memory_heap_initial__size: 512m
+      NEO4J_dbms_memory_heap_max__size: 1g
+
+      NEO4J_dbms_security_procedures_unrestricted: "apoc.*"
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+    networks:
+      - pipeline_network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:7474 || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+    restart: unless-stopped
+
+  # ===========================================================================
+  # DATA MESH — Kafka Consumer + Neo4j Writer (Part 2)
+  # ===========================================================================
+  # Consumes from: graph-records
+  # Writes to:     Neo4j (via MERGE)
+  # On invalid:    graph-records-invalid
+  # On DLQ:        graph-records-dlq
+  #
+  # Health:    http://localhost:8001/health
+  # Metrics:   http://localhost:8001/metrics
+  # API Docs:  http://localhost:8001/docs
+  #
+  # Netflix equivalent:
+  #   Kubernetes Deployment (3 replicas, HPA on consumer_lag metric),
+  #   with a Prometheus sidecar and Grafana dashboards for observability.
+  # ===========================================================================
+  data-mesh:
+    build:
+      context: ../data_mesh
+      dockerfile: Dockerfile
+    container_name: netflix-rdg-data-mesh
+    ports:
+      - "8001:8001"
+    env_file:
+      - ../.env
+    environment:
+      # Override env_file values for Docker networking
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: neo4jpassword
+      NEO4J_DATABASE: neo4j
+      DATA_MESH_HOST: "0.0.0.0"
+      DATA_MESH_PORT: "8001"
+      LOG_FORMAT: json
+      LOG_LEVEL: INFO
+    networks:
+      - pipeline_network
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      neo4j:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8001/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
 # =============================================================================
 # NETWORKS
 # =============================================================================
 networks:
   pipeline_network:
     driver: bridge
-    # All services communicate over this isolated bridge network.
-    # The kafka broker is reachable at hostname "kafka" within this network.
 
 # =============================================================================
 # VOLUMES
@@ -256,5 +304,9 @@ networks:
 volumes:
   kafka_data:
     driver: local
-    # Persists Kafka log segments across container restarts.
-    # Without this, all messages are lost when kafka container restarts.
+  neo4j_data:
+    driver: local
+    # Persists the Neo4j graph across container restarts.
+    # Without this, all nodes and edges are lost on neo4j restart.
+  neo4j_logs:
+    driver: local
